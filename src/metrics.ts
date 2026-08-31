@@ -22,7 +22,7 @@ export class Counter {
   private values = new Map<string, number>();
 
   constructor(
-    private name: string,
+    readonly name: string,
     private help: string,
   ) {}
 
@@ -52,7 +52,7 @@ export class Gauge {
   private values = new Map<string, number>();
 
   constructor(
-    private name: string,
+    readonly name: string,
     private help: string,
   ) {}
 
@@ -91,7 +91,7 @@ export class Histogram {
   private bucketLen: number;
 
   constructor(
-    private name: string,
+    readonly name: string,
     private help: string,
     private bucketValues: number[] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
   ) {
@@ -172,9 +172,30 @@ class Registry {
     return metric;
   }
 
-  format(): string {
-    return this.metrics.map((m) => m.toString()).join("\n") + "\n";
+  format(include: (name: string) => boolean = () => true): string {
+    return (
+      this.metrics
+        .filter((m) => include(m.name))
+        .map((m) => m.toString())
+        .join("\n") + "\n"
+    );
   }
+}
+
+/**
+ * The ingester runs in a worker thread with its own module registry, so its
+ * metrics never reach the main thread's `/metrics` on their own. The worker
+ * posts this text periodically; the primary serves it in place of its own
+ * always-zero copies.
+ */
+export const INGESTER_METRIC_PREFIX = "bookhive_ingester_";
+export const isIngesterMetric = (name: string) => name.startsWith(INGESTER_METRIC_PREFIX);
+let ingesterMetricsSnapshot = "";
+export function setIngesterMetricsSnapshot(text: string): void {
+  ingesterMetricsSnapshot = text;
+}
+export function formatMetrics(): string {
+  return registry.format((name) => !isIngesterMetric(name)) + ingesterMetricsSnapshot;
 }
 
 export const registry = new Registry();
@@ -237,6 +258,24 @@ export const ingesterBackfillQueueDepth = registry.register(
   new Gauge("bookhive_ingester_backfill_queue_depth", "Number of backfills waiting in queue"),
 );
 
+export const ingesterCursorSeq = registry.register(
+  new Gauge("bookhive_ingester_cursor_seq", "Jetstream v2 seq of the last event handled"),
+);
+
+export const ingesterLagSeconds = registry.register(
+  new Gauge(
+    "bookhive_ingester_lag_seconds",
+    "Seconds between the last handled event's time and now",
+  ),
+);
+
+export const ingesterPhase = registry.register(
+  new Gauge(
+    "bookhive_ingester_phase",
+    "1 for the active ingester phase (backfill|live), 0 otherwise",
+  ),
+);
+
 // ─── Counters ───────────────────────────────────────────────────────────────
 
 export const importBooksTotal = registry.register(
@@ -245,6 +284,17 @@ export const importBooksTotal = registry.register(
 
 export const ingesterEventsTotal = registry.register(
   new Counter("bookhive_ingester_events_total", "Total ingester events processed"),
+);
+
+export const ingesterReconnectsTotal = registry.register(
+  new Counter("bookhive_ingester_reconnects_total", "Jetstream websocket reconnects"),
+);
+
+export const ingesterCursorOutdatedTotal = registry.register(
+  new Counter(
+    "bookhive_ingester_cursor_outdated_total",
+    "OutdatedCursor advisories from Jetstream — each one is a data gap",
+  ),
 );
 
 export const scraperRequestsTotal = registry.register(

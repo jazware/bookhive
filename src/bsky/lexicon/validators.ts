@@ -5,6 +5,7 @@
 import { safeParse } from "@atcute/lexicons";
 import * as BookSchema from "./generated/types/buzz/bookhive/book.js";
 import * as BuzzSchema from "./generated/types/buzz/bookhive/buzz.js";
+import * as CatalogBookSchema from "./generated/types/buzz/bookhive/catalogBook.js";
 import * as StrongRefSchema from "./generated/types/com/atproto/repo/strongRef.js";
 import * as ListSchema from "./generated/types/social/popfeed/feed/list.js";
 import * as ListItemSchema from "./generated/types/social/popfeed/feed/listItem.js";
@@ -46,4 +47,8 @@ export function validateListRecord(v: unknown): ValidationResult<ListSchema.Main
 
 export function validateListItemRecord(v: unknown): ValidationResult<ListItemSchema.Main> {
   return fromAtcuteResult(safeParse(ListItemSchema.mainSchema, v));
+}
+
+export function validateCatalogBookRecord(v: unknown): ValidationResult<CatalogBookSchema.Main> {
+  return fromAtcuteResult(safeParse(CatalogBookSchema.mainSchema, v));
 }
