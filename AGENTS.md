@@ -42,7 +42,7 @@ Browser ──> Bun.serve() ──> Hono app ──> Server-rendered JSX pages
                 └── static files (public/)
 
 Worker threads (bundled to .output/server/workers/):
-  ingester-worker     — Jetstream firehose ingest          (src/workers/)
+  ingester-worker     — Jetstream v2 ingest + backfill     (src/workers/)
   og-render-worker    — OG image generation (React+takumi) (src/workers/)
   open-observe-worker — pino log shipping to OpenObserve   (src/workers/)
   import-worker       — CSV import processing              (src/workers/)
@@ -60,6 +60,8 @@ Worker threads (bundled to .output/server/workers/):
 - **The `/explore` aggregates say `INDEXED BY idx_hive_book_stats`, and that is not decoration.** Each groups the whole of `hive_book_author`/`hive_book_genre` joined to `hive_book`, and migration 024 added `hive_book(id, ratingsCount, rating, language)` so that join can be index-only. But **this database has never been `ANALYZE`d** — with no `sqlite_stat1` the planner prefers the UNIQUE `sqlite_autoindex_hive_book_1` for an `id = ?` equality and fetches the whole row from the 1.62 GB table anyway, so the index does nothing unless the query names it. Measured at 350k books: `/explore/authors` 2742ms → 260ms, `/explore`'s genre list 209ms → 21ms. Don't "clean up" the hint, and don't reach for `ANALYZE` instead — it would re-plan every query in an app whose indexes were all tuned against the no-stats planner. `src/utils/authorStats.test.ts` asserts the plans.
 - **`bun:sqlite` is synchronous, so a slow query is a whole-worker outage.** `stmt.all()` blocks the event loop, and production runs 3 processes — a 3s aggregate on a request path stalls a third of _all_ traffic, not just that route. Hence the explore aggregates are cached with **stale-while-revalidate** (`ttl: 24h, revalidateAfter: 1h`), not a plain TTL: a plain TTL makes every expiry a synchronous cliff for whichever request draws the short straw. The caching lives _inside_ `src/utils/authorStats.ts` / `src/utils/exploreGenres.ts`, not at the call sites — the three consumers (`/explore`, `/explore/authors`, XRPC `getExplore`) used to wrap the same query in three different policies, one of which was no cache at all.
 - **Library re-sync** fans out at most `REFETCH_SEARCH_CONCURRENCY` (3) searches.
+- **The ingester speaks Jetstream v2** (`@bsky/jetstream`, `src/bsky/ingester.ts`) and a
+  fresh database backfills the whole network from Jetstream's archive — see "Ingester" below.
 
 **The app shell scroller — never put `overflow-*-auto` on `<main>`.** The `jsxRenderer` in
 `src/routes/main.tsx` wraps every app page in
@@ -538,7 +540,7 @@ the primary worker inside the startup barrier where VACUUM already runs.
 
 ### KV Cache (`src/sqlite-kv.ts`)
 
-SQLite-backed unstorage. Mounts: `search:` (in-memory LRU), `profile:`, `identity:`, `follows_sync:`, `auth_session:`, `auth_state:`, `book_lock:`, `sync_pending:`, `sync_token:`, `page:` (anon page cache). VACUUMed on startup by primary worker; incremental vacuum on 15-min sweep.
+SQLite-backed unstorage. Mounts: `search:` (in-memory LRU), `profile:`, `identity:`, `follows_sync:`, `auth_session:`, `auth_state:`, `book_lock:`, `sync_pending:`, `sync_token:`, `page:` (anon page cache). VACUUMed on startup by primary worker; incremental vacuum on 15-min sweep. Unprefixed keys the ingester owns in the root table: `jetstream:cursor_v2`, `jetstream:catalog_backfill`, `backfill:network_progress`, `backfill_done:<did>`, and the legacy `jetstream:cursor` (read once for migration, never written).
 
 ### Key Utilities (`src/utils/`)
 
@@ -742,17 +744,109 @@ same way the OG worker ships takumi's.
 
 ## AT Protocol / Bluesky
 
-| File                      | Purpose                                                          |
-| ------------------------- | ---------------------------------------------------------------- |
-| `src/bsky/ingester.ts`    | Jetstream firehose — ingests book/buzz records (ingester-worker) |
-| `src/bsky/id-resolver.ts` | DID/handle resolution with caching                               |
-| `src/bsky/bookLookup.ts`  | Book identifier lookup + transformation                          |
-| `src/bsky/lexicon/`       | Generated types + validators from lexicon schemas                |
-| `src/xrpc/router.ts`      | All `/xrpc/*` methods                                            |
-| `lexicons/*.json`         | AT Protocol lexicon definitions (44 files)                       |
-| `lex.config.ts`           | Lexicon codegen config (`bun run lexgen`)                        |
+| File                          | Purpose                                                                                 |
+| ----------------------------- | --------------------------------------------------------------------------------------- |
+| `src/bsky/ingester.ts`        | Jetstream v2 consumer — live tail, archive replay, per-event handlers (ingester-worker) |
+| `src/bsky/jetstreamCursor.ts` | KV resume cursor (`jetstream:cursor_v2`, `{seq,time}`) + v1 `time_us` migration read    |
+| `src/bsky/networkBackfill.ts` | Catalog pass (`hive_book` from `catalogBook` records) + `backfill:network_progress`     |
+| `src/bsky/id-resolver.ts`     | DID/handle resolution with caching                                                      |
+| `src/bsky/bookLookup.ts`      | Book identifier lookup + transformation                                                 |
+| `src/bsky/lexicon/`           | Generated types + validators from lexicon schemas                                       |
+| `src/xrpc/router.ts`          | All `/xrpc/*` methods                                                                   |
+| `lexicons/*.json`             | AT Protocol lexicon definitions (44 files)                                              |
+| `lex.config.ts`               | Lexicon codegen config (`bun run lexgen`)                                               |
 
 **Records**: Books `buzz.bookhive.book`, buzzes `buzz.bookhive.buzz`, lists `social.popfeed.feed.list`/`.listItem`, follows `app.bsky.graph.follow`.
+
+### Ingester (`src/bsky/ingester.ts`)
+
+Consumes **Jetstream v2** (`/xrpc/network.bsky.jetstream.subscribeEvents`, `seq` cursors) via
+`@bsky/jetstream`, one `EventBatch` per SQLite transaction; side effects (Goodreads search,
+catalog write, per-DID `listRecords`) run after commit so they never wait on its lock. Archive
+records arrive as DAG-CBOR and are decoded with `@atcute/cbor`; the existing validators accept
+the result unchanged (`rawEventToIngesterEvent`).
+
+**v2 gives us an archive of the whole network**, and it opens with a full dump, not a tail: the
+first segment holds records with 2024 `createdAt`s. So a snapshot of our four collections _is_
+the network state. `JETSTREAM_BACKFILL` picks the mode at start (`resolveRunMode`):
+
+| KV state at start                            | `auto` does                                              | who hits it          |
+| -------------------------------------------- | -------------------------------------------------------- | -------------------- |
+| `jetstream:cursor_v2` present                | `replay` from that seq — gap-fills any outage, then live | every normal restart |
+| only the v1 `jetstream:cursor` (a `time_us`) | `live` from that timestamp (server reads ≥1e15 as µs)    | prod's first v2 boot |
+| nothing                                      | **full backfill**: catalog pass → replay from 0 → live   | a fresh local DB     |
+
+`never` is live-only (no archive calls); `always` ignores the cursor and replays from 0 — once per
+process; reconnects after that behave as `auto`, so a websocket blip does not redo the backfill. Prod's
+first boot deliberately does **not** replay — pulling 1.4 GB and re-upserting 100k rows on a
+serving primary is a human's decision, and `always` is that knob.
+
+**Phases.** The archive portion of a _full_ backfill is `phase: "backfill"`: unknown `hiveId`s
+are counted (`skippedUncatalogued`) instead of triggering `searchBooks` — the old path was one
+Goodreads scrape per unknown book, ×92k — and there is no `writeCatalogBookIfNeeded`,
+no per-DID `listRecords` backfill and no handle resolution, because the archive already holds
+what those fetch. Everything else, including the gap-fill replay after a restart, is `live` and
+behaves exactly as before. The cutover is detected by record encoding (archive puts are
+`Uint8Array`, live ones JSON); a restart mid-backfill reads `backfill:network_progress` and
+**stays in `backfill`** — otherwise the rest of the archive would run as live and scrape.
+Per-event wide events are suppressed in the backfill phase (one `ingester_batch` summary per
+batch instead).
+
+**The catalog comes from the network too** (`INGEST_CATALOG_FROM_NETWORK`, default off, on in
+`.env.template`). `@bookhive.buzz` (`BOOKHIVE_DID`) publishes every enriched `hive_book` as
+`buzz.bookhive.catalogBook`, and `hiveBookFromCatalogRecord` (`src/utils/catalogBookService.ts`,
+the inverse of `buildCatalogBookValue`) turns those back into `hive_book` + `hive_book_genre` +
+`book_id_map` rows with `enrichedAt` and the catalog link columns set, so neither the enrichment
+drain nor the catalog writer sees work. `runCatalogPass` streams them out of the service repo as
+one `com.atproto.sync.getRepo` CAR (`@atcute/repo` `fromStream`; 224k records upserted in ~80 s, no key)
+**before** the user-data replay, because a user's book can precede the catalog entry for it in
+`seq` order and the ingester drops `user_book` rows whose `hiveId` is unknown. Two approaches
+were measured and rejected: a DID-filtered archive snapshot selects nearly every block of the
+live tail because the service account writes every few seconds (430 MB for the first two days —
+the whole firehose), and `listRecords` paging against the self-hosted PDS ran at ~1.3 s per
+100-record page with timeouts (~40 min). Keep it off in production: there `hive_book` is the source
+those records are built from, and consuming them would be a lagging self-overwrite.
+
+**What the archive costs.** Blocks hold the whole firehose and a consumer pays for every block
+that contains one matching event. The Aug-2026 launch dump packs records by repo and is cheap
+(~1 GB for all of our four collections); the live tail after it is not — measured 2026-08-29 at
+**~132 MB per day of tail for ~1,500 useful events/day**, i.e. ~90 KB per event, and it grows
+~4 GB a month. A fresh local backfill on 2026-08-30 (26 days of tail): **4.6 GB downloaded, ~26
+min** on a fast connection, yielding 223,855 `hive_book`, 110,605 `user_book` across 1,045 users,
+958 lists and 20,139 list items; ~10% of book events were for books the catalog does not have. The relay's
+`com.atproto.sync.listReposByCollection` plus per-DID `listRecords` (the existing
+`backfillUserRepo`) would give the same _current_ state for ~100 MB with no key and no growth;
+that is the obvious follow-up if the archive cost becomes a problem.
+
+**The archive needs an API key; the live socket never does.** `JETSTREAM_API_KEY` goes out as
+a Bearer token and downloads are metered by byte. Enforcement is rolling out host by host
+(2026-08-29: `us-east` returns 401, `us-west` still serves unauthenticated), so on an archive
+401 the ingester **tries the next `JETSTREAM_URL` host first**, and only when all are exhausted
+falls back to live-only from the stored cursor, with an `archive_auth_failed` wide event and
+the progress record marked `failed`. Keys come from the bsky.network account page.
+
+**Cursor.** `jetstream:cursor_v2` holds `{ seq, time }` as an object (never a string — the
+`destr` trap), debounced to ≤1 write/s and flushed on `destroy()`. The worker is `terminate()`d
+on shutdown, so up to a second is replayed on restart; every write is an idempotent `uri` upsert.
+A v1 cursor is a `time_us`, a v2 cursor a `seq` — never write one into the other's key.
+
+**Observability.** `bookhive_ingester_cursor_seq`, `_lag_seconds` (now − event time),
+`_phase{phase}`, `_reconnects_total`, `_cursor_outdated_total` (each advisory is a data gap).
+**All `bookhive_ingester_*` series live in the worker thread's registry**, which the main thread
+cannot see — before this the existing four were served at zero forever. The worker posts
+`registry.format(isIngesterMetric)` every 15s as a `{type:"metrics"}` message and
+`formatMetrics()` (`src/metrics.ts`) splices that snapshot in place of the main thread's copies.
+`GET /admin/ingester/progress` (same `EXPORT_SHARED_SECRET` gate) returns
+`{ backfill, cursor }` read through the KV. The worker posts `{type:"status"}` messages for
+mode/catalog/cutover/restart, logged by the primary.
+
+**Local dev: `bun run ingest`** (`scripts/ingest.ts`) runs the ingester in the foreground
+without the web server — `vp dev` HMR respawns the worker mid-backfill, and with
+`DB_PATH=":memory:"` the worker thread has **its own** empty DB, invisible to the HTTP thread.
+The script refuses `:memory:`. First run on a fresh `.env` copied from `.env.template`
+backfills the network (catalog + records — see "What the archive costs"), then tails live;
+Ctrl-C and rerun resumes.
+`bun run ingest:backfill` forces `JETSTREAM_BACKFILL=always`.
 
 **XRPC queries**: `searchBooks`, `listGenres`, `getBookIdentifiers`, `getBook`, `getProfile`, `getLanguages`, `getExplore`, `getFeed`, `getAuthorBooks`, `getReadingStats`, `getUserLists`, `getList`.
 
@@ -978,20 +1072,22 @@ Keep selected/current states tinted and leave the solid fill to real actions.
 
 ## Build & Dev
 
-| Command             | What                                                         |
-| ------------------- | ------------------------------------------------------------ |
-| `bun run dev`       | Dev server (`bunx --bun vp dev`)                             |
-| `bun run build`     | Production build (`lexgen` + `vp build`) → `.output/server/` |
-| `bun run start`     | Run built server (`bun run .output/server/index.mjs`)        |
-| `bun test`          | Run tests (`bun test src server`)                            |
-| `bun run typecheck` | `vp lint src --type-aware --type-check` + `vp fmt --write`   |
-| `bun run lint`      | Same as typecheck (oxlint/oxfmt via vp, **not** tsc)         |
-| `bun run format`    | `vp fmt`                                                     |
-| `bun run lexgen`    | Regenerate AT Protocol XRPC types from lexicons              |
+| Command                   | What                                                         |
+| ------------------------- | ------------------------------------------------------------ |
+| `bun run dev`             | Dev server (`bunx --bun vp dev`)                             |
+| `bun run ingest`          | Ingester in the foreground; a fresh DB backfills the network |
+| `bun run ingest:backfill` | Same with `JETSTREAM_BACKFILL=always` (replay from seq 0)    |
+| `bun run build`           | Production build (`lexgen` + `vp build`) → `.output/server/` |
+| `bun run start`           | Run built server (`bun run .output/server/index.mjs`)        |
+| `bun test`                | Run tests (`bun test src server`)                            |
+| `bun run typecheck`       | `vp lint src --type-aware --type-check` + `vp fmt --write`   |
+| `bun run lint`            | Same as typecheck (oxlint/oxfmt via vp, **not** tsc)         |
+| `bun run format`          | `vp fmt`                                                     |
+| `bun run lexgen`          | Regenerate AT Protocol XRPC types from lexicons              |
 
 **Build pipeline**: Vite+ wrapping Vite 8 + Rolldown + Nitro (preset `bun`). Production builds use custom entry `server/entry.bun.mjs` (adds `reusePort: true`). Docker CMD is `server/cluster.ts` under `tini` init. The `standaloneBundles()` Vite plugin builds 6 worker entry points into `.output/server/workers/` — the five under `src/workers/` (including the single-shot `parse-worker.ts`) plus `src/scrapers/waf/solver-worker.ts`. TypeScript type checking via **tsgo** (TS 6.x); linting via **oxlint**, formatting via **oxfmt**, both through the `vp` CLI. **Do not use `@/…` in `src/` or `server/`.** `vite.config.ts` maps `@` → `./src`, but the root `tsconfig.json` has no matching `paths`, so tsgo cannot resolve it and the import fails typecheck while bundling fine. Nothing in `src/`/`server/` uses it today; the alias that _is_ live is `app/`'s own `@/*` → `app/*`, declared in `app/tsconfig.json`. Runtime requires `bun >= 1.3.14`. Pre-commit hook runs `vp staged` → `vp check --fix`.
 
-Notable deps: hono, kysely, zod 4, iron-session, unstorage + ocache, `@atcute/*`, `@takumi-rs/image-response` + React 19 (OG only), pino, `@hono/prometheus`, `@opentelemetry/*`, basecoat-css, envalid.
+Notable deps: hono, kysely, zod 4, iron-session, unstorage + ocache, `@atcute/*`, `@bsky/jetstream` (+ peer `@atproto/lex`, pure JS — the worker bundle inlines it), `@takumi-rs/image-response` + React 19 (OG only), pino, `@hono/prometheus`, `@opentelemetry/*`, basecoat-css, envalid.
 
 **`bunfig.toml` preloads `src/test/env-setup.ts`, and that is load-bearing.**
 envalid freezes `env` at import, so `DB_PATH`/`LIBRARY_DIR` can only be set
@@ -1043,19 +1139,19 @@ users need to re-consent** before their PDS will issue these tokens.
 
 ## Workers, Logging & Observability
 
-| Path                                 | Purpose                                                 |
-| ------------------------------------ | ------------------------------------------------------- |
-| `src/workers/ingester-worker.ts`     | Jetstream ingest (off-thread)                           |
-| `src/workers/og-render/`             | OG image render (React + takumi)                        |
-| `src/workers/open-observe-worker.ts` | pino → OpenObserve log shipping                         |
-| `src/workers/import/`                | CSV import processing                                   |
-| `src/logger/index.ts`                | pino logger; redacts cookies                            |
-| `src/metrics.ts`                     | Prometheus metrics                                      |
-| `src/pds/client.ts`                  | Self-hosted PDS support                                 |
-| `server/cluster.ts`                  | Multi-process supervisor (Docker CMD)                   |
-| `server/worker-exit.ts`              | Exit classification + procfs memory read                |
-| `server/entry.bun.mjs`               | Custom Nitro entry (SO_REUSEPORT)                       |
-| `server/plugins/`                    | `otel-sdk.ts`, `request-tracing.ts`, `cache-headers.ts` |
+| Path                                 | Purpose                                                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `src/workers/ingester-worker.ts`     | Jetstream ingest (off-thread); `ingesterDeps.ts` opens its DB/KV, shared with `scripts/ingest.ts` |
+| `src/workers/og-render/`             | OG image render (React + takumi)                                                                  |
+| `src/workers/open-observe-worker.ts` | pino → OpenObserve log shipping                                                                   |
+| `src/workers/import/`                | CSV import processing                                                                             |
+| `src/logger/index.ts`                | pino logger; redacts cookies                                                                      |
+| `src/metrics.ts`                     | Prometheus metrics                                                                                |
+| `src/pds/client.ts`                  | Self-hosted PDS support                                                                           |
+| `server/cluster.ts`                  | Multi-process supervisor (Docker CMD)                                                             |
+| `server/worker-exit.ts`              | Exit classification + procfs memory read                                                          |
+| `server/entry.bun.mjs`               | Custom Nitro entry (SO_REUSEPORT)                                                                 |
+| `server/plugins/`                    | `otel-sdk.ts`, `request-tracing.ts`, `cache-headers.ts`                                           |
 
 Per-process metrics carry a `worker` label from `WORKER_INDEX`. Memory debugging: use `Anonymous` (not `Rss`) — RSS includes reclaimable SQLite mmap. `/debug/memory` separates them.
 

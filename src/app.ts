@@ -10,7 +10,7 @@ import { endTime, startTime, timing } from "hono/timing";
 import { loadViteManifest, getAssetUrlsFromManifest, getInlineCss } from "./utils/manifest";
 import { createContextMiddleware, type AppDeps, type AppEnv, type HonoServer } from "./context";
 import { env } from "./env";
-import { registry, startRuntimeMetricsCollection } from "./metrics";
+import { formatMetrics, startRuntimeMetricsCollection } from "./metrics";
 import { anonPageCache } from "./middleware/anon-page-cache";
 import { errorCaptureMiddleware } from "./middleware/error-capture";
 import { opentelemetryMiddleware } from "./middleware/index.ts";
@@ -118,7 +118,7 @@ export function createApp({ startTime: serverStartTime, deps }: CreateAppOptions
     // Combine @hono/prometheus default metrics with our custom metrics
     const honoResponse = await printMetrics(c);
     const honoText = await honoResponse.text();
-    const customMetrics = registry.format();
+    const customMetrics = formatMetrics();
     return c.text(honoText + "\n" + customMetrics, 200, {
       "Content-Type": "text/plain; charset=utf-8",
     });

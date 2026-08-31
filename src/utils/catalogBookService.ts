@@ -7,7 +7,11 @@ import type { SessionClient } from "../auth/client";
 import type { AppContext } from "../context";
 import { createActorResolver } from "../bsky/id-resolver";
 import { ids } from "../bsky/lexicon/ids";
+import type { CatalogBook } from "../bsky/lexicon";
+import type { Database } from "../db";
+import { syncHiveBookGenres } from "../db";
 import type { BlobRef, HiveBook, HiveId } from "../types";
+import { upsertBookIdentifiersBatch } from "./bookIdentifiers";
 import { loadGenresForHiveBook, loadGenresMapForHiveBooks } from "./hiveBookGenres.js";
 import { normalizeBookMeta } from "./bookMeta";
 import { uploadImageBlob } from "./uploadImageBlob";
@@ -59,7 +63,11 @@ function safeJsonParse<T>(json: string, fallback: T, context: string): T {
   }
 }
 
-function buildCatalogBookValue(book: HiveBook, blobs?: CatalogBlobs, catalogGenres?: string[]) {
+export function buildCatalogBookValue(
+  book: HiveBook,
+  blobs?: CatalogBlobs,
+  catalogGenres?: string[],
+) {
   const meta = normalizeBookMeta(book.meta);
 
   return {
@@ -102,6 +110,128 @@ function buildCatalogBookValue(book: HiveBook, blobs?: CatalogBlobs, catalogGenr
     ...(meta.secondaryAuthors ? { secondaryAuthors: meta.secondaryAuthors } : {}),
     ...(meta.ratingsDistribution ? { ratingsDistribution: meta.ratingsDistribution } : {}),
   };
+}
+
+/**
+ * Inverse of `buildCatalogBookValue`, for seeding `hive_book` from the network
+ * (`INGEST_CATALOG_FROM_NETWORK`). `enrichedAt` is set so the drain does not
+ * queue a Goodreads fetch for every row, and the catalog link columns are set
+ * so `writeCatalogBookIfNeeded` sees nothing to write back.
+ */
+export function hiveBookFromCatalogRecord(
+  record: CatalogBook.Record,
+  uri: string,
+): { book: HiveBook; genres: string[] } {
+  const identifiers = record.identifiers ?? {};
+  const meta = normalizeBookMeta(
+    JSON.stringify({
+      numPages: record.numPages,
+      publicationYear: record.publicationYear,
+      publisher: record.publisher,
+      authorBio: record.authorBio,
+      language: record.language,
+      secondaryAuthors: record.secondaryAuthors,
+      ratingsDistribution: record.ratingsDistribution,
+    }),
+  );
+  // `deriveBookIdentifiers` reads ISBNs off meta, as enrichment writes them.
+  const metaJson = JSON.stringify({
+    ...meta,
+    ...(identifiers.isbn10 ? { isbn: identifiers.isbn10 } : {}),
+    ...(identifiers.isbn13 ? { isbn13: identifiers.isbn13 } : {}),
+  });
+  return {
+    book: {
+      id: record.id as HiveId,
+      title: record.title,
+      authors: record.authors,
+      source: record.source ?? "Goodreads",
+      sourceUrl: record.sourceUrl ?? null,
+      sourceId: record.sourceId ?? null,
+      cover: record.cover ?? null,
+      thumbnail: record.thumbnail ?? record.cover ?? "",
+      description: record.description ?? null,
+      rating: record.rating ?? null,
+      ratingsCount: record.ratingsCount ?? null,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      rawTitle: null,
+      series: record.series ?? null,
+      meta: metaJson === "{}" ? null : metaJson,
+      enrichedAt: record.updatedAt,
+      enrichAttempts: 0,
+      enrichFailedAt: null,
+      identifiers: record.identifiers ? JSON.stringify(record.identifiers) : null,
+      language: record.language ?? meta.language ?? null,
+      hiveBookAtUri: uri,
+      hiveBookCatalogUpdatedAt: record.updatedAt,
+    },
+    genres: record.genres ?? [],
+  };
+}
+
+/** Upsert catalog-derived books; a row newer than the record is left alone. */
+export async function upsertHiveBooksFromCatalog(
+  db: Database,
+  items: Array<{ record: CatalogBook.Record; uri: string }>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const all = items.map(({ record, uri }) => hiveBookFromCatalogRecord(record, uri));
+  // Genres and identifiers follow the row; a locally newer row keeps its own.
+  const newerLocally = new Map<string, string>();
+  for (let i = 0; i < all.length; i += 500) {
+    const existing = await db
+      .selectFrom("hive_book")
+      .select(["id", "updatedAt"])
+      .where(
+        "id",
+        "in",
+        all.slice(i, i + 500).map((m) => m.book.id),
+      )
+      .execute();
+    for (const row of existing) newerLocally.set(row.id, row.updatedAt);
+  }
+  const mapped = all.filter((m) => {
+    const local = newerLocally.get(m.book.id);
+    return local === undefined || local <= m.book.updatedAt;
+  });
+  if (mapped.length === 0) return;
+  const rows = mapped.map((m) => m.book);
+  for (let i = 0; i < rows.length; i += 100) {
+    await db
+      .insertInto("hive_book")
+      .values(rows.slice(i, i + 100))
+      .onConflict((oc) =>
+        oc
+          .column("id")
+          .doUpdateSet((c) => ({
+            title: c.ref("excluded.title"),
+            authors: c.ref("excluded.authors"),
+            source: c.ref("excluded.source"),
+            sourceUrl: c.ref("excluded.sourceUrl"),
+            sourceId: c.ref("excluded.sourceId"),
+            cover: c.ref("excluded.cover"),
+            thumbnail: c.ref("excluded.thumbnail"),
+            description: c.ref("excluded.description"),
+            rating: c.ref("excluded.rating"),
+            ratingsCount: c.ref("excluded.ratingsCount"),
+            updatedAt: c.ref("excluded.updatedAt"),
+            series: c.ref("excluded.series"),
+            meta: c.ref("excluded.meta"),
+            enrichedAt: c.ref("excluded.enrichedAt"),
+            identifiers: c.ref("excluded.identifiers"),
+            language: c.ref("excluded.language"),
+            hiveBookAtUri: c.ref("excluded.hiveBookAtUri"),
+            hiveBookCatalogUpdatedAt: c.ref("excluded.hiveBookCatalogUpdatedAt"),
+          }))
+          .where((eb) => eb(eb.ref("hive_book.updatedAt"), "<=", eb.ref("excluded.updatedAt"))),
+      )
+      .execute();
+  }
+  for (const { book, genres } of mapped) {
+    await syncHiveBookGenres(db, book.id, genres.length ? JSON.stringify(genres) : null);
+  }
+  await upsertBookIdentifiersBatch(db, rows);
 }
 
 /**

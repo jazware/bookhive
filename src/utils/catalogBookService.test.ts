@@ -13,6 +13,7 @@ import { createStorage } from "unstorage";
 import memoryDriver from "unstorage/drivers/memory";
 import type { Storage } from "unstorage";
 
+import type { HiveBook } from "../types";
 import { getBackfillProgress, type BackfillProgress } from "./catalogBookService";
 
 const KEY = "backfill:catalog_progress";
@@ -91,5 +92,92 @@ describe("getBackfillProgress", () => {
     const raw = await kv.getItem(KEY);
     expect(typeof raw).toBe("object");
     expect((await getBackfillProgress(kv)).status).toBe("completed");
+  });
+});
+
+describe("hiveBookFromCatalogRecord", () => {
+  it("inverts buildCatalogBookValue", async () => {
+    const { buildCatalogBookValue, hiveBookFromCatalogRecord } =
+      await import("./catalogBookService");
+    const book: HiveBook = {
+      id: "bk_abc" as HiveBook["id"],
+      title: "Dune",
+      authors: "Frank Herbert\tSomeone Else",
+      source: "Goodreads",
+      sourceUrl: "https://www.goodreads.com/book/show/234225.Dune",
+      sourceId: "234225",
+      cover: "https://images.example/cover.jpg",
+      thumbnail: "https://images.example/thumb.jpg",
+      description: "Sand.",
+      rating: 4230,
+      ratingsCount: 1_000_000,
+      createdAt: "2025-01-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+      rawTitle: "Dune (Dune, #1)",
+      series: JSON.stringify({ title: "Dune", position: "1", webUrl: "https://g/series/1" }),
+      meta: JSON.stringify({
+        numPages: 412,
+        publicationYear: 1965,
+        publisher: "Chilton",
+        language: "English",
+        isbn: "0441013597",
+        isbn13: "9780441013593",
+        authorBio: "Bio",
+        secondaryAuthors: [{ name: "Someone Else", role: "Narrator" }],
+        ratingsDistribution: [1, 2, 3, 4, 5],
+      }),
+      enrichedAt: "2026-08-01T00:00:00.000Z",
+      enrichAttempts: 0,
+      enrichFailedAt: null,
+      identifiers: JSON.stringify({
+        hiveId: "bk_abc",
+        goodreadsId: "234225",
+        isbn10: "0441013597",
+        isbn13: "9780441013593",
+      }),
+      language: "English",
+      hiveBookAtUri: null,
+      hiveBookCatalogUpdatedAt: null,
+    };
+    const record = buildCatalogBookValue(book, undefined, ["Science Fiction", "Classics"]);
+    const uri = "at://did:plc:enu2j5xjlqsjaylv3du4myh4/buzz.bookhive.catalogBook/bk_abc";
+    const { book: back, genres } = hiveBookFromCatalogRecord(record as never, uri);
+
+    expect(genres).toEqual(["Science Fiction", "Classics"]);
+    expect(back).toMatchObject({
+      id: "bk_abc",
+      title: "Dune",
+      authors: "Frank Herbert\tSomeone Else",
+      source: "Goodreads",
+      sourceUrl: book.sourceUrl,
+      sourceId: "234225",
+      cover: book.cover,
+      thumbnail: book.thumbnail,
+      description: "Sand.",
+      rating: 4230,
+      ratingsCount: 1_000_000,
+      createdAt: book.createdAt,
+      updatedAt: book.updatedAt,
+      series: book.series,
+      language: "English",
+      identifiers: book.identifiers,
+      // Set so the enrichment drain and the catalog writer both see nothing to do.
+      enrichedAt: book.updatedAt,
+      hiveBookAtUri: uri,
+      hiveBookCatalogUpdatedAt: book.updatedAt,
+    });
+    // rawTitle is not in the lexicon; everything else in meta survives, ISBNs included.
+    expect(back.rawTitle).toBeNull();
+    expect(JSON.parse(back.meta!)).toMatchObject({
+      numPages: 412,
+      publicationYear: 1965,
+      publisher: "Chilton",
+      language: "English",
+      isbn: "0441013597",
+      isbn13: "9780441013593",
+      authorBio: "Bio",
+      secondaryAuthors: [{ name: "Someone Else", role: "Narrator" }],
+      ratingsDistribution: [1, 2, 3, 4, 5],
+    });
   });
 });

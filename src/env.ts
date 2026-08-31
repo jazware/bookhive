@@ -1,4 +1,4 @@
-import { cleanEnv, num, port, str, testOnly } from "envalid";
+import { bool, cleanEnv, num, port, str, testOnly } from "envalid";
 
 // Bun loads .env automatically; envalid reads process.env
 
@@ -54,6 +54,23 @@ export const env = cleanEnv(process.env, {
   }),
   /** Optional: set in CI/deploy for observability (e.g. git rev-parse HEAD) */
   BUILD_SHA: str({ default: "", desc: "Commit or build identifier" }),
+  JETSTREAM_URL: str({
+    default: "https://jetstream.us-east.bsky.network,https://jetstream.us-west.bsky.network",
+    desc: "Jetstream v2 host(s), comma-separated, https:// not wss://. The ingester rotates through them on restart, and on an archive 401 before falling back to live-only. The public jetstream{1,2}.* hosts speak v1 and will not work here.",
+  }),
+  JETSTREAM_API_KEY: str({
+    default: "",
+    desc: "API key for Jetstream's HTTP archive (planSnapshot/getBlock), sent as a Bearer token. Bluesky-hosted instances meter and may require it; the live socket never does. Empty sends no auth.",
+  }),
+  JETSTREAM_BACKFILL: str({
+    default: "auto",
+    choices: ["auto", "never", "always"],
+    desc: "auto: replay from the stored seq cursor (a fresh DB backfills the whole network first; a DB with only a v1 cursor migrates it and goes live). never: live socket only, no archive calls. always: ignore the cursor and replay the archive from the start.",
+  }),
+  INGEST_CATALOG_FROM_NETWORK: bool({
+    default: false,
+    desc: "Seed hive_book from @bookhive.buzz's own buzz.bookhive.catalogBook records instead of Goodreads. For local dev: in production hive_book is the source those records are built from, so consuming them there would be a lagging self-overwrite.",
+  }),
   BOOKHIVE_SERVICE_HANDLE: str({
     default: "",
     desc: "Handle for @bookhive.buzz service account (app password auth)",

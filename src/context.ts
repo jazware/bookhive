@@ -33,6 +33,7 @@ import type { BidirectionalResolver } from "./bsky/id-resolver";
 import { ServiceJwtVerifier } from "@atcute/xrpc-server/auth";
 import type { AtprotoAudience } from "@atcute/lexicons/syntax";
 import { BOOKHIVE_DID } from "./constants";
+import { setIngesterMetricsSnapshot } from "./metrics";
 import { sweepStaleUploads } from "./utils/uploadPersonalBook";
 import type { Database } from "./db";
 import { createDb, migrateToLatest } from "./db";
@@ -287,6 +288,10 @@ export async function createAppDeps(): Promise<AppDeps> {
     ingesterWorker.onmessage = (event: MessageEvent) => {
       if (event.data.type === "wideEvent") {
         logger.info(event.data.payload);
+      } else if (event.data.type === "status") {
+        logger.info({ ingester: event.data.payload }, "ingester status");
+      } else if (event.data.type === "metrics") {
+        setIngesterMetricsSnapshot(event.data.payload);
       } else if (event.data.type === "ready") {
         logger.info("ingester worker ready");
       }

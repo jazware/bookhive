@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { readCursorStart } from "../bsky/jetstreamCursor";
+import { getNetworkBackfillProgress } from "../bsky/networkBackfill";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -60,6 +62,25 @@ const admin = new Hono<AppEnv>()
     // lands on a worker that never ran the backfill, or after a restart.
     const ctx = c.get("ctx");
     return c.json(await getBackfillProgress(ctx.kv));
+  })
+  .get("/ingester/progress", async (c) => {
+    const authorization = c.req.header("authorization");
+    if (
+      !env.EXPORT_SHARED_SECRET ||
+      !isAuthorizedExportRequest({
+        authorizationHeader: authorization,
+        sharedSecret: env.EXPORT_SHARED_SECRET,
+      })
+    ) {
+      return c.json({ message: "Not Found" }, 404);
+    }
+
+    const ctx = c.get("ctx");
+    const [backfill, cursor] = await Promise.all([
+      getNetworkBackfillProgress(ctx.kv),
+      readCursorStart(ctx.kv),
+    ]);
+    return c.json({ backfill, cursor });
   })
   .get("/export", async (c) => {
     const ctx = c.get("ctx");
